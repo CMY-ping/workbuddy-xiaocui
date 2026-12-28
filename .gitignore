@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.pyo
+*.log
+*.pid
+watch.stop
+manual_stop.flag
+.env
+app/_runtime/
+evidence/
+_backup/
