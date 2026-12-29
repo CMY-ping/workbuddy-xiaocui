@@ -34,8 +34,9 @@ git clone https://github.com/CMY-ping/workbuddy-xiaocui.git
 | --- | --- | --- |
 | `XIAOCUI_HOME` | 仓库根目录 | 完整小翠程序根目录；需其下有 `app/quota_widget.py`、`app/watch_workbuddy.py` 及根目录 `启动小翠.cmd` / `停止小翠.cmd` |
 | `XIAOCUI_PLUGIN_KEY` | `workbuddy-xiaocui@xiaocui-local` | `%USERPROFILE%\.workbuddy\settings.json` 中 `enabledPlugins` 的总开关键 |
+| `XIAOCUI_DAILY_HOOK` | 空（不执行） | 可选的用户自配每日 Python 脚本路径；卡片 ON 且 WorkBuddy 运行时每天按日触发一次，与挂件窗口是否可见无关 |
 
-插件总开关读取与写入都只针对上述单个键，原子替换，不影响其他配置。
+插件总开关读取与写入都只针对上述单个键，原子替换，不影响其他配置。本仓库**不含**任何自动签到或私有积分接口脚本；每日钩子完全由使用者自行提供，默认关闭。
 
 ## 手动使用
 
@@ -47,8 +48,8 @@ python "<skill目录>/scripts/control.py" stop
 
 | 命令 | 行为 |
 | --- | --- |
-| `status` | 输出挂载根目录、卡片总开关、守护进程、手动停用标记、挂件 PID、角色/主 UI 窗口与面板位图状态 |
-| `start` | 打开卡片总开关、清除 `manual_stop.flag` / `watch.stop`，确保守护在跑（缺失时通过计划任务 COM 在会话沙箱外拉起），随后由守护拉起挂件 |
+| `status` | 输出挂载根目录、卡片总开关、守护进程、手动停用标记、挂件 PID、角色/主 UI 窗口、面板位图、业务心跳与每日钩子状态 |
+| `start` | 打开卡片总开关、清除 `manual_stop.flag` / `watch.stop`，确保守护在跑（缺失时通过计划任务 COM 在会话沙箱外拉起），随后由守护拉起挂件；**绝不从调用方进程直接派生挂件** |
 | `stop` | 关闭卡片总开关、写 `manual_stop.flag` 并停止挂件本体；**守护保留待命** |
 
 ## 控制模型
@@ -59,8 +60,27 @@ python "<skill目录>/scripts/control.py" stop
 | 卡片 OFF | ≤3 秒收起，不补拉 | 常驻 |
 | 手动 `stop` | 收起并写 `manual_stop.flag` | 常驻（卡片 OFF→ON 或 `start` 自动清标记恢复） |
 | WorkBuddy 退出 | 挂件按 owned-window 逻辑隐藏 | 常驻，WorkBuddy 重开后自动恢复 |
+| 窗口仍在但后台任务僵死 | 心跳超过 300 秒时先杀后拉新实例 | 常驻；旧版挂件不写心跳则不受影响 |
+| 每日任务（可选钩子） | 与窗口可见性完全解耦 | 仅在卡片 ON、WorkBuddy 运行时按本地日期触发一次，失败 5 分钟后重试 |
 
-`watch_workbuddy.py` 的决策函数是纯函数 `decide_action(enabled, manual_off, wb_running, widget_running, since_last_launch)`，覆盖 16 种布尔组合与冷却边界性质测试：仅当「卡片 ON、无手动停用、WorkBuddy 运行、挂件缺失、超过 12 秒冷却」时启动；任一关闭条件成立时若挂件在则停止。
+### 心跳契约（防「窗口在但任务停摆」）
+
+完整挂件每 10 秒原子写入 `app/widget_heartbeat.json`：
+
+```json
+{"ts": 1767000000.0, "pid": 12345}
+```
+
+守护读取 `ts` 计算距今秒数，超过 `HEARTBEAT_TIMEOUT = 300` 秒且已过 12 秒启动冷却即执行 `restart`（先杀旧进程再拉起），并在每次拉起/停止时清理旧心跳文件，避免刚启动误杀。未写心跳的旧版挂件返回 `None`，不触发重启，保持向后兼容。
+
+### 每日任务与可见性解耦
+
+WorkBuddy 主窗最小化或被遮挡时，挂件会按 owned-window 逻辑隐藏；若每日任务仍绑在「可见态」上，就会出现「电脑一直开机却整日未执行」的问题。本包用两层机制规避：
+
+1. 完整挂件本体（本机常驻版）已把每日领取移出 `active_evt` 可见性门控，隐藏态仍每 5 分钟检查一次；
+2. 本管理包额外提供 `XIAOCUI_DAILY_HOOK`：指定一个你自己的 `.py` 脚本，守护在卡片 ON 且 WorkBuddy 运行时按日触发一次，与挂件可见/隐藏无关；执行结果记入 `app/daily_hook_state.json`，输出末尾写入 `app/daily_hook.log`。默认不配置、不执行任何命令。
+
+`watch_workbuddy.py` 的决策函数是纯函数 `decide_action(enabled, manual_off, wb_running, widget_running, since_last_launch, heartbeat_age=None)`，覆盖 96 种布尔/冷却/心跳组合性质测试：仅当「卡片 ON、无手动停用、WorkBuddy 运行、挂件缺失、超过 12 秒冷却」时启动；心跳超 300 秒时重启；任一关闭条件成立时若挂件在则停止。
 
 ## 插件钩子说明（WorkBuddy 5.13.2）
 

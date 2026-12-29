@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "workbuddy-xiaocui",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "桌面常驻小翠看板娘的技能与管理包：卡片开关即总开关，点击弹出额度面板。独立社区作品，非官方。",
   "author": {
     "name": "CMY-ping"

@@ -3,6 +3,9 @@
 
 - XIAOCUI_HOME：完整小翠程序根目录（默认本仓库根目录）
 - XIAOCUI_PLUGIN_KEY：settings.json enabledPlugins 总开关键
+- XIAOCUI_DAILY_HOOK：可选的用户自配每日 Python 脚本（默认空，不执行任何命令）
+- 心跳契约：挂件每 10 秒原子写 app/widget_heartbeat.json {"ts":..., "pid":...}；
+  守护在心跳超 300 秒时判定「窗口在但后台任务僵死」并先杀后拉。未写心跳的旧版挂件不受影响。
 - 守护自身不随「关闭小翠」退出；watch.stop 仅用于卸载自启。
 """
 import ctypes
@@ -10,6 +13,7 @@ import glob
 import json
 import os
 import subprocess
+import sys
 import time
 from ctypes import wintypes as wt
 
@@ -17,13 +21,20 @@ BASE = os.environ.get("XIAOCUI_HOME") or os.path.dirname(os.path.dirname(os.path
 APP = os.path.join(BASE, "app")
 SETTINGS_FILE = os.path.join(os.path.expanduser("~"), ".workbuddy", "settings.json")
 PLUGIN_KEY = os.environ.get("XIAOCUI_PLUGIN_KEY", "workbuddy-xiaocui@xiaocui-local")
+DAILY_HOOK = os.environ.get("XIAOCUI_DAILY_HOOK", "")
 LOG = os.path.join(APP, "watch.log")
 STOP = os.path.join(APP, "watch.stop")
 MANUAL_OFF = os.path.join(APP, "manual_stop.flag")
 PID_FILE = os.path.join(APP, "widget.pid")
+HEARTBEAT_FILE = os.path.join(APP, "widget_heartbeat.json")
+DAILY_HOOK_STATE = os.path.join(APP, "daily_hook_state.json")
+DAILY_HOOK_LOG = os.path.join(APP, "daily_hook.log")
 WIDGET = os.path.join(APP, "quota_widget.py")
 INTERVAL = 3.0
 LAUNCH_COOLDOWN = 12.0
+HEARTBEAT_TIMEOUT = 300.0
+DAILY_HOOK_RETRY = 300.0
+DAILY_HOOK_TIMEOUT = 90.0
 
 k = ctypes.windll.kernel32
 u = ctypes.windll.user32
@@ -76,11 +87,19 @@ def log(msg):
         pass
 
 
-def decide_action(enabled, manual_off, wb_running, widget_running, since_last_launch):
-    """纯决策函数：返回 'launch' / 'stop' / 'none'，便于性质测试。"""
+def decide_action(enabled, manual_off, wb_running, widget_running, since_last_launch, heartbeat_age=None):
+    """纯决策函数（便于性质测试）：返回 'launch' / 'restart' / 'stop' / 'none'。
+
+    heartbeat_age 为 None 表示挂件未写心跳（旧版或刚启动），不触发僵死重启；
+    每次拉起/停止都会清理旧心跳文件，因此无需对年龄取 min，避免掩盖启动初期的僵死。
+    """
     if not enabled or manual_off or not wb_running:
         return "stop" if widget_running else "none"
-    if not widget_running and since_last_launch >= LAUNCH_COOLDOWN:
+    if widget_running:
+        if heartbeat_age is not None and heartbeat_age > HEARTBEAT_TIMEOUT and since_last_launch >= LAUNCH_COOLDOWN:
+            return "restart"
+        return "none"
+    if since_last_launch >= LAUNCH_COOLDOWN:
         return "launch"
     return "none"
 
@@ -116,12 +135,90 @@ def xiaocui_window():
     return u.FindWindowW("WBQuotaXiaoCui", None)
 
 
+def heartbeat_age(now):
+    """返回挂件心跳距今秒数；文件缺失或损坏返回 None（兼容旧版挂件）。"""
+    try:
+        with open(HEARTBEAT_FILE, "r", encoding="utf-8") as f:
+            ts = float(json.load(f).get("ts", 0))
+        return max(0.0, now - ts) if ts > 0 else None
+    except Exception:
+        return None
+
+
 def pythonw():
     base = os.path.join(os.path.expanduser("~"), ".workbuddy", "binaries", "python", "versions")
     for p in sorted(glob.glob(os.path.join(base, "*", "pythonw.exe")), reverse=True):
         if os.path.isfile(p):
             return p
     return "pythonw.exe"
+
+
+def python_cli():
+    """与 pythonw 同目录的控制台解释器，用于可选每日钩子捕获输出。"""
+    pyw = pythonw()
+    if pyw != "pythonw.exe":
+        cand = os.path.join(os.path.dirname(pyw), "python.exe")
+        if os.path.isfile(cand):
+            return cand
+    return sys.executable
+
+
+def save_daily_hook_state(state):
+    try:
+        os.makedirs(APP, exist_ok=True)
+        tmp = DAILY_HOOK_STATE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False)
+        os.replace(tmp, DAILY_HOOK_STATE)
+    except OSError:
+        pass
+
+
+def read_daily_hook_state():
+    try:
+        with open(DAILY_HOOK_STATE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def daily_hook_due(now):
+    """按本地日期去重；失败后 DAILY_HOOK_RETRY 秒内不重复执行。"""
+    if not DAILY_HOOK:
+        return False
+    st = read_daily_hook_state()
+    if st.get("date") == time.strftime("%Y-%m-%d", time.localtime(now)):
+        return False
+    if st.get("rc") not in (0, None) and now - float(st.get("ts") or 0) < DAILY_HOOK_RETRY:
+        return False
+    return os.path.isfile(DAILY_HOOK) and DAILY_HOOK.lower().endswith(".py")
+
+
+def run_daily_hook_if_due(now):
+    """可选每日任务钩子：与挂件可见性解耦，卡片 ON 且 WorkBuddy 运行时按日触发一次。
+
+    默认 DAILY_HOOK 为空，不执行任何外部命令；脚本完全由使用者显式指定。
+    """
+    if not daily_hook_due(now):
+        return False
+    log("daily hook due -> %s" % DAILY_HOOK)
+    rc = -1
+    try:
+        cp = subprocess.run(
+            [python_cli(), DAILY_HOOK], cwd=APP,
+            capture_output=True, text=True, timeout=DAILY_HOOK_TIMEOUT,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        rc = cp.returncode
+        out = ((cp.stdout or "") + (cp.stderr or "")).strip()[-1500:]
+        if out:
+            with open(DAILY_HOOK_LOG, "w", encoding="utf-8") as f:
+                f.write(out + "\n")
+    except Exception as e:
+        log("daily hook failed: %s" % e)
+    save_daily_hook_state({"date": time.strftime("%Y-%m-%d", time.localtime(now)), "ts": now, "rc": rc})
+    log("daily hook done rc=%s" % rc)
+    return True
 
 
 def stop_xiaocui():
@@ -143,14 +240,20 @@ def stop_xiaocui():
             k.TerminateProcess(h, 0)
             k.CloseHandle(h)
             log("widget stopped (pid=%s)" % pid)
-    try:
-        if os.path.isfile(PID_FILE):
-            os.remove(PID_FILE)
-    except OSError:
-        pass
+    for p in (PID_FILE, HEARTBEAT_FILE):
+        try:
+            if os.path.isfile(p):
+                os.remove(p)
+        except OSError:
+            pass
 
 
 def launch_xiaocui():
+    try:
+        if os.path.isfile(HEARTBEAT_FILE):
+            os.remove(HEARTBEAT_FILE)
+    except OSError:
+        pass
     if not os.path.isfile(WIDGET):
         log("widget script missing: %s" % WIDGET)
         return
@@ -184,7 +287,7 @@ def main():
     mutex = k.CreateMutexW(None, False, "Local\\WorkBuddyQuotaWatch_v1")
     if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
         return
-    log("watcher started (portable v2, home=%s)" % BASE)
+    log("watcher started (portable v3, home=%s, daily_hook=%s)" % (BASE, bool(DAILY_HOOK)))
     last_launch = 0.0
     prev_enabled = read_card_enabled()
     while True:
@@ -209,16 +312,28 @@ def main():
         manual_off = os.path.isfile(MANUAL_OFF)
         wb_up = workbuddy_running()
         widget_up = bool(xiaocui_window())
-        action = decide_action(enabled, manual_off, wb_up, widget_up, time.time() - last_launch)
+        now = time.time()
+        hb_age = heartbeat_age(now)
+        action = decide_action(enabled, manual_off, wb_up, widget_up, now - last_launch, hb_age)
         if action == "stop":
             log("stop condition met (enabled=%s manual_off=%s wb=%s)" % (enabled, manual_off, wb_up))
             stop_xiaocui()
             time.sleep(1.0)
+        elif action == "restart":
+            log("widget heartbeat stale (age=%ss) -> restart" % int(hb_age or 0))
+            stop_xiaocui()
+            time.sleep(1.0)
+            last_launch = time.time()
+            launch_xiaocui()
+            time.sleep(2.0)
         elif action == "launch":
             last_launch = time.time()
             log("launching widget (enabled=True wb=True)")
             launch_xiaocui()
             time.sleep(2.0)
+        # 每日任务与挂件可见性解耦：后台常开、窗口隐藏时仍按日触发
+        if enabled and not manual_off and wb_up:
+            run_daily_hook_if_due(now)
         time.sleep(INTERVAL)
 
 

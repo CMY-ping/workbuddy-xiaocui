@@ -19,6 +19,10 @@ APP = os.path.join(BASE, "app")
 START_CMD = "启动小翠.cmd"
 STOP_CMD = "停止小翠.cmd"
 PID_FILE = os.path.join(APP, "widget.pid")
+HEARTBEAT_FILE = os.path.join(APP, "widget_heartbeat.json")
+HEARTBEAT_TIMEOUT = 300.0
+DAILY_HOOK_STATE = os.path.join(APP, "daily_hook_state.json")
+DAILY_HOOK = os.environ.get("XIAOCUI_DAILY_HOOK", "")
 WATCH_STOP = os.path.join(APP, "watch.stop")
 MANUAL_OFF = os.path.join(APP, "manual_stop.flag")
 WATCH_PY = os.path.join(APP, "watch_workbuddy.py")
@@ -152,6 +156,23 @@ def status():
     print("主 UI 窗口：%s（当前%s）" % ("已创建" if panel else "无",
                                        "可见" if panel and u.IsWindowVisible(panel) else "隐藏"))
     print("面板位图：%s" % ("已就绪" if panel_ready() else "未就绪"))
+    hb = "无（旧版挂件或未启动）"
+    try:
+        with open(HEARTBEAT_FILE, "r", encoding="utf-8") as f:
+            age = max(0.0, time.time() - float(json.load(f).get("ts", 0)))
+        hb = "%.1f 秒前（%s）" % (age, "正常" if age <= HEARTBEAT_TIMEOUT else "超时")
+    except Exception:
+        pass
+    print("业务心跳：%s" % hb)
+    dh = "未配置"
+    try:
+        with open(DAILY_HOOK_STATE, "r", encoding="utf-8") as f:
+            st = json.load(f)
+        dh = "%s 执行 rc=%s" % (st.get("date") or "?", st.get("rc"))
+    except Exception:
+        pass
+    if DAILY_HOOK:
+        print("每日任务钩子：%s（状态：%s）" % (DAILY_HOOK, dh))
     return 0 if alive else 1
 
 
@@ -236,18 +257,13 @@ def start():
         except OSError:
             pass
     watcher_ok = ensure_watcher()
+    if not watcher_ok:
+        print("无法拉起常驻守护；为避免会话沙箱污染子进程，本脚本不会直接派生挂件。")
+        log("start failed: watcher unavailable")
+        return 1
     pid = current_pid()
-    if not pid and watcher_ok:
-        for _ in range(60):
-            pid = current_pid()
-            if pid:
-                break
-            time.sleep(0.2)
-    if not pid and not watcher_ok and os.path.isfile(os.path.join(BASE, START_CMD)):
-        subprocess.run(["cmd.exe", "/c", START_CMD], cwd=BASE, env=clean_env(),
-                       creationflags=CREATE_NO_WINDOW, timeout=25,
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(40):
+    if not pid:
+        for _ in range(100):
             pid = current_pid()
             if pid:
                 break
@@ -256,7 +272,7 @@ def start():
         print("已开启（卡片总开关已打开），PID %s。守护在跑，WorkBuddy 开着即自动驻留。" % pid)
         log("start ok pid=%s" % pid)
         return 0
-    print("启动超时：15 秒内未发现挂件窗口/进程，请检查 app\\widget.log 与 WorkBuddy 是否在运行。")
+    print("启动超时：20 秒内未发现挂件窗口/进程，请检查 app\\watch.log、app\\widget.log 与 WorkBuddy 是否在运行。")
     log("start timeout")
     return 1
 
@@ -274,11 +290,12 @@ def stop():
             if h:
                 k.TerminateProcess(h, 0)
                 k.CloseHandle(h)
-        try:
-            if os.path.isfile(PID_FILE):
-                os.remove(PID_FILE)
-        except OSError:
-            pass
+        for p in (PID_FILE, HEARTBEAT_FILE):
+            try:
+                if os.path.isfile(p):
+                    os.remove(p)
+            except OSError:
+                pass
     time.sleep(1.2)
     if current_pid():
         print("停止失败，挂件进程仍在运行。")

@@ -31,6 +31,7 @@ python "<skill目录>/scripts/control.py" stop
 | --- | --- | --- |
 | `XIAOCUI_HOME` | 本仓库根目录 | 完整小翠程序所在目录（其下需有 `app/quota_widget.py`、`app/watch_workbuddy.py` 与根目录 `.cmd` 入口） |
 | `XIAOCUI_PLUGIN_KEY` | `workbuddy-xiaocui@xiaocui-local` | WorkBuddy `settings.json` 中作为总开关的 `enabledPlugins` 键 |
+| `XIAOCUI_DAILY_HOOK` | 空（不执行） | 可选的用户自配每日 `.py` 脚本；按本地日期每天触发一次，与挂件可见性无关 |
 
 若只安装了本轻量包而没有完整挂件程序，`status` 仍可运行；`start`/`stop` 会提示缺少 `app/quota_widget.py` 及设置方式。
 
@@ -38,8 +39,10 @@ python "<skill目录>/scripts/control.py" stop
 
 1. **卡片开关 = 总开关**：`%USERPROFILE%\.workbuddy\settings.json` 的 `enabledPlugins[XIAOCUI_PLUGIN_KEY]` 为 `true` 且 `WorkBuddy-app.exe` 运行时，守护约每 3 秒检查一次，小翠窗口缺失即补拉；拨到 `false` 后约 3 秒收起挂件。
 2. **守护常驻不退出**：关闭小翠只停挂件本体并写 `app/manual_stop.flag` 防止立即补拉，守护进程继续待命；卡片开关 `false → true` 跳变时自动清除该标记。仅卸载自启时使用的 `watch.stop` 会让守护退出。
-3. **`start` 不直接派生挂件**：只打开卡片总开关、清标记并确保守护在跑，随后由沙箱外守护拉起挂件，避免会话沙箱作业污染子进程（退出码 5）。
+3. **`start` 不直接派生挂件**：只打开卡片总开关、清标记并确保守护在跑，随后由沙箱外守护拉起挂件，避免会话沙箱作业污染子进程（退出码 5）。守护拉不起来时直接报错退出，不退回本地派生。
 4. **跟随 WorkBuddy 窗口**：主窗最小化/隐藏时挂件按自身 owned-window 逻辑隐藏并自动跟随；卡片开启状态下 WorkBuddy 重启后小翠自动回来，无需新建任务发消息。
+5. **心跳防僵死**：挂件每 10 秒原子写 `app/widget_heartbeat.json`；守护在心跳超 300 秒且过启动冷却时先杀后拉，修复「窗口在但后台任务停摆」；不写心跳的旧版挂件不受影响。
+6. **每日任务不受可见性门控**：守护在卡片 ON 且 WorkBuddy 运行时按本地日期触发 `XIAOCUI_DAILY_HOOK`（默认空，由用户显式配置），挂件隐藏时同样执行；结果按日期去重写入 `app/daily_hook_state.json`。回答「为什么今天没自动领取」时，应同时检查挂件隐藏态领取逻辑与每日钩子配置。
 
 ## 结果处理
 
@@ -50,5 +53,5 @@ python "<skill目录>/scripts/control.py" stop
 ## 边界
 
 - 仅支持 Windows + WorkBuddy 5.13.2 本地插件/技能机制；非腾讯官方出品或认证。
-- 不调用 WorkBuddy 私有积分桥、不自动签到、不读写用户积分数据、不修改注册表开机自启项。
+- 不调用 WorkBuddy 私有积分桥、不内置自动签到、不读写用户积分数据、不修改注册表开机自启项；`XIAOCUI_DAILY_HOOK` 仅执行使用者显式提供的脚本。
 - 不修改 WorkBuddy 安装目录；角色成品帧与图标仅供个人使用，v9 角色形象为作者自绘。
